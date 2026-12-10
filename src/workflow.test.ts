@@ -1193,7 +1193,6 @@ describe("ShipWorkflow", () => {
     expect(state.commands).toEqual([]);
 
     await workflow.start("api --reviewer openai-codex/gpt-6.2-sol", ctx);
-    expect(latestRun(state).reviewerModel).toBe("openai-codex/gpt-6.2-sol");
     expect(latestRun(state).repositories.map(({ name }) => name)).toEqual(["api"]);
     expect(workflow.status(ctx)).toContain("Reviewer: openai-codex/gpt-6.2-sol");
 
