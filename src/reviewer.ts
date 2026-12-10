@@ -159,6 +159,7 @@ export async function runWorkspaceReviewer(
     "-p",
     "--no-session",
     "--no-extensions",
+    "--no-mcp",
     ...providerExtensions,
     "-e",
     reviewerExtensionPath(),

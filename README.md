@@ -17,7 +17,7 @@ Run `/ship` on a repository or multi-repo workspace to **rebase your branch, sim
 
 ## Requirements
 
-- Pi 0.84 or newer
+- Pi 1.9 or newer
 - Git
 - GitHub CLI (`gh`), authenticated for `github.com`
 - Clean, committed feature branches (and no local-only commits on default-branch context repos)
@@ -72,7 +72,7 @@ Operational commands:
 ## Safety properties
 
 - **Clean-tree guard** — Refuses to start with uncommitted changes; default-branch context repos stay immutable.
-- **Read-only reviewer** — Reviewer subprocess has no bash, edit, or write tools.
+- **Read-only reviewer** — Reviewer subprocess has no bash, edit, write, or MCP tools.
 - **Reviewed-SHA & drift checks** — Re-checks base branches before publishing (restarting from rebase if a default branch moved) and verifies pushed commits match the reviewed SHA.
 - **Safe pushes & resumability** — Existing remote branches use `--force-with-lease`; interrupted runs can continue with `/ship resume`.
 - **No unsolicited PR replies** — PR comments are evaluated locally without auto-replying or resolving threads on GitHub (only optional comment-based re-triggers for automated reviewers after a fix push).

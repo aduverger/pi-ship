@@ -135,6 +135,8 @@ export default function reviewerChild(pi: ExtensionAPI): void {
         case "log":
           args = ["log", "--oneline", "--decorate", `${repository.baseRef}..HEAD`, "--"];
           break;
+        default:
+          throw new Error(`Unknown ship_git action: ${String(params.action)}`);
       }
 
       const result = await pi.exec("git", args, {
