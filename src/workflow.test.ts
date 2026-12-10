@@ -1172,6 +1172,37 @@ describe("ShipWorkflow", () => {
     expect(noWatchState.commands.some(({ command, args }) => command === "gh" && args[0] === "pr" && args[1] === "checks")).toBe(false);
   });
 
+  it("uses a validated --reviewer override for every review and keeps it across restore", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-reviewer-"));
+    await createClonedRepository(workspace, "api", true);
+    const state: FakePiState = { entries: [], messages: [], commands: [] };
+    const reviewerModels: (string | undefined)[] = [];
+    const reviewer = async (...args: [unknown, ReviewerManifest, unknown, unknown, string?]) => {
+      reviewerModels.push(args[4]);
+      return passingReviewer();
+    };
+    const workflow = new ShipWorkflow(fakePi(state), reviewer);
+    const ctx = {
+      ...fakeContext(workspace),
+      modelRegistry: { find: (provider: string, id: string) => provider === "openai-codex" && id === "gpt-6.2-sol" ? {} : undefined },
+    } as unknown as ExtensionCommandContext;
+
+    await expect(workflow.start("--reviewer", ctx)).rejects.toThrow("--reviewer requires a provider/model value");
+    await expect(workflow.start("--reviewer gpt-6.2-sol", ctx)).rejects.toThrow("must be provider/model");
+    await expect(workflow.start("--reviewer=openai-codex/unknown", ctx)).rejects.toThrow("Unknown reviewer model: openai-codex/unknown");
+    expect(state.commands).toEqual([]);
+
+    await workflow.start("api --reviewer openai-codex/gpt-6.2-sol", ctx);
+    expect(latestRun(state).repositories.map(({ name }) => name)).toEqual(["api"]);
+    expect(workflow.status(ctx)).toContain("Reviewer: openai-codex/gpt-6.2-sol");
+
+    const restored = new ShipWorkflow(fakePi(state), reviewer);
+    const stateEntry = { type: "custom", customType: "pi-ship-state", data: latestRun(state) } as SessionEntry;
+    restored.restore(fakeContext(workspace, [stateEntry]));
+    await completeApiPreparation(restored, ctx, "Ship API change.");
+    expect(reviewerModels).toEqual(["openai-codex/gpt-6.2-sol"]);
+  });
+
   it("investigates failed CI checks after publish, commits and pushes the fix, and finishes when CI turns green", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "pi-ship-ci-fix-"));
     const api = await createClonedRepository(workspace, "api", true);

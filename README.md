@@ -54,6 +54,7 @@ Inside a Git repository, `/ship` targets that repository. From a parent workspac
 /ship --interactive          # pause for your decision on review findings & PR comments
 /ship --no-watch             # stop after creating/updating PRs without watching CI/comments
 /ship api frontend           # target specific child repos in a workspace
+/ship --reviewer openai-codex/gpt-6.2-sol  # review with a different provider/model than the session
 ```
 
 Operational commands:
@@ -67,6 +68,7 @@ Operational commands:
 **Mode & limits:**
 - **Auto mode (default)** applies evidence-based dispositions automatically without pausing (up to 5 independent review rounds and 3 post-PR watch cycles). Any remaining findings at the review cap are disclosed as PR follow-ups, and ready PRs with remaining blocking findings are returned to draft.
 - **`--interactive`** pauses after independent review rounds and new PR comments to present findings and wait for your decisions before editing code.
+- **`--reviewer provider/model`** overrides the reviewer model (default: the current session model). It is validated before any repository is touched, kept for every review round and `/ship resume`, and shown in `/ship status`. Thinking stays at `high`.
 - **Claude providers**: When using `claude-bridge` or `claude-code`, the reviewer automatically loads your installed `pi-claude-bridge` (`pi install npm:pi-claude-bridge`) or `pi-claude-code` (`pi install git:github.com/earendil-works/pi-claude-code`) package.
 
 ## Safety properties

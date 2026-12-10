@@ -133,6 +133,16 @@ Test-curation summaries are internal evidence, not requirements or pull-request 
 Use ship_git to inspect every changed repository's summary, name-status, complete diff, and commit history. When ship_git returns a nextCursor, repeat the same request with that cursor until complete is true. Read surrounding implementation and selected unchanged repositories where needed. Check cross-repository contracts explicitly. Do not edit files. Finish by calling submit_review exactly once.`;
 }
 
+export function parseModelReference(reference: string): { provider: string; id: string } {
+  const separator = reference.indexOf("/");
+  const provider = reference.slice(0, separator);
+  const id = reference.slice(separator + 1);
+  if (separator < 0 || !provider || !id) {
+    throw new Error(`Reviewer model must be provider/model, got: ${reference}`);
+  }
+  return { provider, id };
+}
+
 function isReviewResult(value: unknown): value is ReviewResult {
   if (!value || typeof value !== "object") return false;
   const review = value as Partial<ReviewResult>;
@@ -144,10 +154,12 @@ export async function runWorkspaceReviewer(
   manifest: ReviewerManifest,
   signal: AbortSignal | undefined,
   onProgress?: (message: string) => void,
+  modelOverride?: string,
 ): Promise<ReviewResult> {
-  if (!ctx.model) throw new Error("No active model is available for code review.");
+  const model = modelOverride ? parseModelReference(modelOverride) : ctx.model;
+  if (!model) throw new Error("No active model is available for code review.");
 
-  const providerExtensions = providerExtensionArgs(ctx.model.provider);
+  const providerExtensions = providerExtensionArgs(model.provider);
 
   const tempDirectory = await mkdtemp(join(tmpdir(), "pi-ship-review-"));
   const manifestPath = join(tempDirectory, "manifest.json");
@@ -171,7 +183,7 @@ export async function runWorkspaceReviewer(
     "--append-system-prompt",
     REVIEW_SYSTEM_PROMPT,
     "--model",
-    `${ctx.model.provider}/${ctx.model.id}`,
+    `${model.provider}/${model.id}`,
     "--thinking",
     "high",
     "--tools",

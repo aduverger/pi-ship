@@ -126,6 +126,21 @@ describe("reviewer provider loading", () => {
       .toEqual(["find", "grep", "ls", "read", "ship_git", "submit_review"]);
   });
 
+  it("launches the override model and its provider package instead of the session model", async () => {
+    const providerPath = join(agentDir, "npm", "node_modules", "pi-claude-bridge");
+    await mkdir(providerPath, { recursive: true });
+    await writeFile(join(providerPath, "package.json"), "{}");
+    const ctx = { model: { provider: "openai", id: "session-model" } } as ExtensionContext;
+
+    await runWorkspaceReviewer(
+      ctx, { root: agentDir, intent: "Review", repositories: [] }, undefined, undefined, "claude-bridge/opus",
+    );
+
+    const args = vi.mocked(spawn).mock.calls[0]![1] as string[];
+    expect(args[args.indexOf("--model") + 1]).toBe("claude-bridge/opus");
+    expect(args).toContain(providerPath);
+  });
+
   it.each([
     ["claude-bridge", "pi install npm:pi-claude-bridge"],
     ["claude-code", "pi install git:github.com/earendil-works/pi-claude-code"],
