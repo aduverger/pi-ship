@@ -29,7 +29,6 @@ import {
   waitForPullRequestSettlement,
   type PullRequestWatchOptions,
 } from "./pr-watch.js";
-import { withRelatedPullRequests } from "./related-prs.js";
 import {
   formatFullReview,
   formatReviewSummary,
@@ -62,6 +61,24 @@ const REVIEW_DECISION_ANALYSIS = `Analyze every finding against the code and int
 Start with "Background you need first": a concise explanation of the feature, relevant architecture and data flow, and domain concepts needed to assess the findings. Then present each finding separately. For each one, explain the intended behavior, the concrete problem and evidence in plain language, the realistic impact and why it matters, the proposed fix, and your recommended disposition—fix, accept, or defer—with rationale and tradeoffs. Define project-specific terms, connect affected components end to end, and include a focused code excerpt when it materially clarifies the issue. Keep the presentation concise but self-contained for someone who has not read the code.
 
 Before recommending a disposition, distinguish technical validity from whether a fix is proportionate now. For scenario-dependent findings, inspect relevant authoritative fixtures, source data, production-like examples, current tests, and UI or API prevention paths when available. Classify the scenario as current, realistically reachable, or theoretical; estimate its likely frequency and fix surface; and identify undefined product semantics. The rationale must summarize this evidence when relevant. Technical validity and a small patch are not sufficient. Fix when the issue affects agreed behavior or exposes a direct, credible threat to a security or data-integrity invariant and the remedy is proportionate. Prefer accept or defer for theoretical cases; do not create new guarantees merely to close findings. Apply this investigation only where relevant; direct bugs do not require artificial fixture or reachability checks.`;
+
+const PR_DRAFT_GUIDANCE = `Prepare one clear, scannable GitHub pull request title and body for every changed repository below, written for a teammate who was not in this session to give them a quick overview of what was done and why before they read the diff.
+
+Style rules:
+- Organize by behavior, domain concept, or flow—never by file path. Reviewers already have the GitHub "Files changed" tab, so do not list changed files, test file names, internal symbol/parameter plumbing, or mechanical edits.
+- Explain the high-level design and why each behavior matters; use a compact Markdown table when a matrix or mapping (e.g. states, permissions, or modes) makes the rule immediately scannable.
+- Mention code identifiers, endpoints, or config keys only when they clarify a contract or boundary (e.g. a new endpoint, public config field, or key entry point)—not as a file-by-file inventory.
+- Keep it concise and skip empty or boilerplate sections.
+- Do not recap routine automated checks (formatting, linting, type checking, standard unit tests, CI runs)—only call out non-obvious verification, manual/live testing, or notable unverified gaps.
+- Describe only the final deliverables and their rationale; do not mention workflow phases (simplify, testing, independent review), test-curation counts, review history, finding dispositions, secrets, or the raw conversation.
+
+Sections (include only those that carry real signal):
+- **Why**: 1 short paragraph explaining the problem, gap, or goal (plus a 1-line link to prerequisite or stacked PRs only when relevant).
+- **What changed**: Conceptual bullets (with optional short subheadings or a compact table for larger PRs) explaining the design and user/system behavior.
+- **Boundaries & tradeoffs** (optional): Material design decisions, intentional non-changes/boundaries, temporary constraints, or notable unverified gaps worth flagging to reviewers.
+- **Rollout / Follow-ups** (optional): Deploy ordering, migrations or one-off post-deploy steps, manual checks still pending, or deferred findings from a capped review (with severity, impact, and follow-up context).
+
+Do not ask for publication confirmation; /ship already authorized it. Call ship_report with action "publish" and all drafts.`;
 
 const PR_WATCH_STAGES = new Set<ShipRun["stage"]>(["watching", "awaiting-pr-decision", "fixing-pr"]);
 
@@ -852,17 +869,20 @@ export class ShipWorkflow {
 
     let updatedExistingPullRequest = false;
     for (const repository of changed) {
-      if (repository.pullRequestUrl) {
-        updatedExistingPullRequest = true;
-        continue;
-      }
       const draft = byRepository.get(repository.name);
       if (!draft) continue;
-      const upserted = await this.upsertPullRequest(repository, draft.title, draft.body);
-      repository.pullRequestUrl = upserted.url;
-      if (upserted.existed) updatedExistingPullRequest = true;
+      let existed: boolean;
+      if (repository.pullRequestUrl) {
+        await this.editPullRequest(repository, draft.title, draft.body);
+        existed = true;
+      } else {
+        const upserted = await this.upsertPullRequest(repository, draft.title, draft.body);
+        repository.pullRequestUrl = upserted.url;
+        existed = upserted.existed;
+      }
+      if (existed) updatedExistingPullRequest = true;
       if (this.run.watch && repository.handledCommentIds === undefined) {
-        repository.handledCommentIds = upserted.existed
+        repository.handledCommentIds = existed
           ? (await fetchPullRequestComments(this.runCommand, repository, signal)).map((comment) => comment.sourceId)
           : [];
       }
@@ -875,26 +895,12 @@ export class ShipWorkflow {
       }
     }
 
-    const links = new Map(changed.flatMap((repository) => repository.pullRequestUrl ? [[repository.name, repository.pullRequestUrl] as const] : []));
-    for (const repository of changed) {
-      const draft = byRepository.get(repository.name);
-      if (!draft || !repository.pullRequestUrl) continue;
-      const body = withRelatedPullRequests(draft.body, links, repository.name);
-      await this.editPullRequest(repository, draft.title, body);
-    }
-
     if (!this.run.watch) {
       this.run.stage = "complete";
       this.persist(ctx);
       return this.result(this.completeShipSummary());
     }
 
-    for (const repository of changed) {
-      if (repository.pullRequestUrl && repository.handledCommentIds === undefined) {
-        repository.handledCommentIds = (await fetchPullRequestComments(this.runCommand, repository, signal))
-          .map((comment) => comment.sourceId);
-      }
-    }
     this.run.prWatchCycle ??= 0;
     this.persist(ctx);
     return this.watchPullRequests(
@@ -1337,10 +1343,10 @@ export class ShipWorkflow {
     const repositories = changedRepositories(this.run)
       .map(
         (repository) =>
-          `### ${repository.name}\n\nSummary:\n${repository.summary ?? "Inspect the final diff."}\n\nTests:\n${testsMarkdown(repository.tests) || "- Not reported"}`,
+          `### ${repository.name}\n\nSummary:\n${repository.summary ?? "Inspect the final diff."}\n\nVerification context:\n${testsMarkdown(repository.tests) || "- Not reported"}`,
       )
       .join("\n\n");
-    return `Prepare one concise GitHub pull request title and body for every changed repository below. Each body must help a human reviewer who was not in this session and include: Intent, Changes, Decisions and tradeoffs, Testing, and Risks or follow-ups. Describe only the final deliverables and their rationale; do not mention the Simplify or Test workflow phases, test-curation counts, or internal phase activity. In Testing, combine recurring routine gates—formatting, linting, static analysis, type checking, ordinary automated tests, and routine builds—into one short result line using category names instead of exact commands. Keep unusual environment setup, artifact inspection, migration validation, and manual behavioral verification as separate entries. Include a Cross-repository context section only when another selected repository materially affects the change, review, rollout, or testing; omit it for a single-repository ship or when there is no cross-repository context to flag. Do not include an Independent review section, review history, finding dispositions, secrets, or the raw conversation. Do not ask for publication confirmation; /ship already authorized it. Call ship_report with action "publish" and all drafts.\n\n## Workspace intent\n\n${this.run.intent}\n\n${repositories}${this.buildCappedFindingGuidance()}`;
+    return `${PR_DRAFT_GUIDANCE}\n\n## Workspace intent\n\n${this.run.intent}\n\n${repositories}${this.buildCappedFindingGuidance()}`;
   }
 
   private buildCappedFindingGuidance(): string {
@@ -1353,7 +1359,7 @@ export class ShipWorkflow {
         return `- [${finding.severity}] ${finding.repository}: ${finding.title}\n  Impact: ${finding.impact}\n  ${context}: ${decision.rationale}`;
       })
       .join("\n");
-    return `\n\nThe autonomous review limit was reached. Include every item below concisely in Risks or follow-ups for its named repository, preserving its severity, impact, and supplied tradeoff or follow-up context. Include it in another repository's PR only when it materially affects that PR. Do not label this as independent review or mention workflow internals.\n\n${findings}`;
+    return `\n\nThe autonomous review limit was reached. Include every item below concisely in Rollout / Follow-ups for its named repository, preserving its severity, impact, and supplied tradeoff or follow-up context. Include it in another repository's PR only when it materially affects that PR. Do not label this as independent review or mention workflow internals.\n\n${findings}`;
   }
 
   private formatReview(): string {
