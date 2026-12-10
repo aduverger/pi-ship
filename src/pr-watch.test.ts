@@ -125,10 +125,9 @@ describe("pr-watch", () => {
     ]);
   });
 
-  it("polls until checks settle, filters already-handled comments, and respects zero-check grace window", async () => {
+  it("polls until checks settle and returns only unhandled new comments", async () => {
     let clock = 0;
     let checkPoll = 0;
-    const progress: string[] = [];
     const runCommand: CommandRunner = async (_command, args) => {
       if (args[0] === "pr" && args[1] === "checks") {
         checkPoll += 1;
@@ -175,11 +174,9 @@ describe("pr-watch", () => {
           clock += ms;
         },
       },
-      undefined,
-      (message) => progress.push(message),
     );
 
-    expect(progress).toEqual(["Watching PR checks (api: 1 pending, 0 passed)"]);
+    expect(checkPoll).toBe(2);
     expect(settlement.failedChecks).toHaveLength(1);
     expect(settlement.failedChecks[0]?.name).toBe("ci");
     expect(settlement.comments).toHaveLength(1);
@@ -190,6 +187,36 @@ describe("pr-watch", () => {
       body: "New bug",
     });
     expect(settlement.timedOutRepositories).toEqual([]);
+  });
+
+  it("settles repositories with no CI checks once the grace window elapses", async () => {
+    let clock = 0;
+    let checkPolls = 0;
+    const runCommand: CommandRunner = async (_command, args) => {
+      if (args[0] === "pr" && args[1] === "checks") {
+        checkPolls += 1;
+        return { stdout: "", stderr: "no checks reported on the 'feature' branch", code: 1, killed: false };
+      }
+      return ok("[]");
+    };
+
+    const settlement = await waitForPullRequestSettlement(
+      runCommand,
+      [repo()],
+      {
+        pollIntervalMs: 100,
+        noChecksGraceMs: 200,
+        timeoutMs: 1_000,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+
+    expect(checkPolls).toBe(3);
+    expect(clock).toBe(200);
+    expect(settlement).toEqual({ failedChecks: [], comments: [], timedOutRepositories: [] });
   });
 
   it("reports timed-out repositories when checks remain pending past timeout", async () => {
