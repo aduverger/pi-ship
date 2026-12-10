@@ -47,6 +47,7 @@ const packed = new Set(packResult.files.map((file) => file.path));
 const modules = [
   "git",
   "index",
+  "pr-watch",
   "related-prs",
   "review-display",
   "reviewer-child",
