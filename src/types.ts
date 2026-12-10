@@ -82,6 +82,7 @@ export interface PullRequestComment {
   repository: string;
   kind: "review-comment" | "review" | "issue-comment";
   author: string;
+  authorAssociation?: string;
   body: string;
   createdAt: string;
   url?: string;
@@ -97,6 +98,7 @@ export interface PullRequestWatchBatch {
   comments: PullRequestComment[];
   decisions?: FindingDecision[];
   timedOutRepositories?: string[];
+  postedRetriggerComments?: string[];
 }
 
 export interface PullRequestRetriggerComment {

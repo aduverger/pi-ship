@@ -39,6 +39,7 @@ interface RawCheck {
 interface RawPullRequestReviewComment {
   id?: number;
   user?: { login?: string };
+  author_association?: string;
   body?: string;
   created_at?: string;
   html_url?: string;
@@ -51,6 +52,7 @@ interface RawPullRequestReviewComment {
 interface RawPullRequestReview {
   id?: number;
   user?: { login?: string };
+  author_association?: string;
   body?: string;
   submitted_at?: string;
   html_url?: string;
@@ -59,6 +61,7 @@ interface RawPullRequestReview {
 interface RawIssueComment {
   id?: number;
   user?: { login?: string };
+  author_association?: string;
   body?: string;
   created_at?: string;
   html_url?: string;
@@ -201,6 +204,7 @@ export async function fetchPullRequestComments(
       repository: repository.name,
       kind: "review-comment",
       author: comment.user?.login ?? "unknown",
+      ...(comment.author_association ? { authorAssociation: comment.author_association } : {}),
       body,
       createdAt: comment.created_at ?? "",
       ...(comment.html_url ? { url: comment.html_url } : {}),
@@ -217,6 +221,7 @@ export async function fetchPullRequestComments(
       repository: repository.name,
       kind: "review",
       author: review.user?.login ?? "unknown",
+      ...(review.author_association ? { authorAssociation: review.author_association } : {}),
       body,
       createdAt: review.submitted_at ?? "",
       ...(review.html_url ? { url: review.html_url } : {}),
@@ -230,6 +235,7 @@ export async function fetchPullRequestComments(
       repository: repository.name,
       kind: "issue-comment",
       author: comment.user?.login ?? "unknown",
+      ...(comment.author_association ? { authorAssociation: comment.author_association } : {}),
       body,
       createdAt: comment.created_at ?? "",
       ...(comment.html_url ? { url: comment.html_url } : {}),
@@ -388,13 +394,16 @@ export function formatPullRequestWatchBatch(batch: PullRequestWatchBatch): strin
       const location = comment.path
         ? `${comment.repository}/${comment.path}${comment.line ? `:${comment.line}` : ""}`
         : comment.repository;
+      const author = comment.authorAssociation
+        ? `${comment.author} (${comment.authorAssociation})`
+        : comment.author;
       const meta = [
         `- Kind: ${comment.kind}`,
-        `- Author: ${comment.author}`,
+        `- Author: ${author}`,
         `- Location: ${location}`,
         ...(comment.url ? [`- URL: ${comment.url}`] : []),
       ].join("\n");
-      return `### ${comment.id} — ${comment.repository} (${comment.author})\n\n${meta}\n\n${comment.body}`;
+      return `### ${comment.id} — ${comment.repository} (${author})\n\n${meta}\n\n${comment.body}`;
     });
     sections.push(`### New PR comments\n\n${commentBlocks.join("\n\n")}`);
   }

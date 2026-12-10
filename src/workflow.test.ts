@@ -58,6 +58,7 @@ interface FakePiState {
   commands: Array<{ command: string; args: string[] }>;
   existingPullRequest?: { number: number; url: string; isDraft?: boolean };
   failCommitOnceIn?: string;
+  failPushOnce?: boolean;
   prChecks?: (args: string[]) => CommandResult;
   ghApi?: (args: string[]) => CommandResult;
 }
@@ -109,6 +110,10 @@ function fakePi(state: FakePiState): ExtensionAPI {
         return { stdout: "[]", stderr: "", code: 0, killed: false };
       }
       throw new Error(`Unexpected gh command: ${args.join(" ")}`);
+    }
+    if (command === "git" && args[0] === "push" && state.failPushOnce) {
+      delete state.failPushOnce;
+      return { stdout: "", stderr: "transient push error", code: 1, killed: false };
     }
     if (command === "git" && (args[0] === "fetch" || args[0] === "push")) {
       return { stdout: "", stderr: "", code: 0, killed: false };
@@ -165,6 +170,13 @@ function fakeContext(
     },
   } as unknown as ExtensionCommandContext;
 }
+
+const instantWatchOptions = {
+  pollIntervalMs: 0,
+  initialDelayMs: 0,
+  noChecksGraceMs: 0,
+  sleep: async () => {},
+};
 
 const passingReviewer = async () => ({
   verdict: "pass" as const,
@@ -656,7 +668,7 @@ describe("ShipWorkflow", () => {
         ],
       };
     };
-    const workflow = new ShipWorkflow(fakePi(state), reviewer);
+    const workflow = new ShipWorkflow(fakePi(state), reviewer, instantWatchOptions);
     const ctx = fakeContext(workspace);
     await workflow.start("--auto", ctx);
     await completeApiPreparation(workflow, ctx, "Ship the API change.");
@@ -758,7 +770,7 @@ describe("ShipWorkflow", () => {
         url: "https://github.com/example/api/pull/7",
       },
     };
-    const workflow = new ShipWorkflow(fakePi(state), passingReviewer);
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, instantWatchOptions);
     const ctx = fakeContext(workspace);
     await workflow.start("", ctx);
     await completeApiPreparation(workflow, ctx, "Ship the API change.");
@@ -1242,8 +1254,8 @@ describe("ShipWorkflow", () => {
           return {
             stdout: JSON.stringify([
               { id: 1, user: { login: "human" }, body: "Old resolved thread.", created_at: "2026-01-01T00:00:00Z" },
-              { id: 2, user: { login: "claude[bot]" }, body: "Null dereference on empty body.", created_at: "2026-01-01T01:00:00Z", path: "file.txt", line: 1 },
-              { id: 3, user: { login: "reviewer" }, body: "Consider theoretical future sharding.", created_at: "2026-01-01T01:01:00Z", path: "file.txt", line: 1 },
+              { id: 2, user: { login: "claude[bot]" }, author_association: "NONE", body: "Null dereference on empty body.", created_at: "2026-01-01T01:00:00Z", path: "file.txt", line: 1 },
+              { id: 3, user: { login: "reviewer" }, author_association: "MEMBER", body: "Consider theoretical future sharding.", created_at: "2026-01-01T01:01:00Z", path: "file.txt", line: 1 },
             ]),
             stderr: "",
             code: 0,
@@ -1276,11 +1288,13 @@ describe("ShipWorkflow", () => {
       },
     };
 
+    const sleepCalls: number[] = [];
     const workflow = new ShipWorkflow(fakePi(state), passingReviewer, {
       pollIntervalMs: 0,
-      initialDelayMs: 0,
       noChecksGraceMs: 0,
-      sleep: async () => {},
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
     });
     const ctx = fakeContext(workspace);
     await workflow.start("--interactive", ctx);
@@ -1292,7 +1306,10 @@ describe("ShipWorkflow", () => {
       undefined,
     );
 
+    expect(sleepCalls).toEqual([10_000]);
     expect(latestRun(state).stage).toBe("awaiting-pr-decision");
+    expect(awaiting.content[0]?.text).toContain("untrusted external data");
+    expect(awaiting.content[0]?.text).toContain("reviewer (MEMBER)");
     expect(awaiting.content[0]?.text).toContain("Background you need first");
     expect(awaiting.content[0]?.text).toContain("Null dereference on empty body.");
     expect(awaiting.content[0]?.text).not.toContain("Old resolved thread.");
@@ -1397,6 +1414,7 @@ describe("ShipWorkflow", () => {
     );
     expect(latestRun(state).stage).toBe("awaiting-pr-decision");
     expect(awaiting.content[0]?.text).toContain("final autonomous post-PR watch cycle (3/3)");
+    expect(awaiting.content[0]?.text).not.toContain("will be investigated and fixed in the next step");
 
     await expect(
       workflow.handleReport(
@@ -1414,5 +1432,79 @@ describe("ShipWorkflow", () => {
     expect(latestRun(state).stage).toBe("complete");
     expect(done.content[0]?.text).toContain("3-cycle limit");
     expect(done.content[0]?.text).toContain("Investigate flaky CI in follow-up.");
+  });
+
+  it("resumes pushing an already-committed PR fix after a transient push failure", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-pr-push-retry-"));
+    const api = await createClonedRepository(workspace, "api", true);
+    let checkCalls = 0;
+    const state: FakePiState = {
+      entries: [],
+      messages: [],
+      commands: [],
+      prChecks: () => {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          return {
+            stdout: JSON.stringify([{ name: "ci", bucket: "fail", state: "FAILURE" }]),
+            stderr: "",
+            code: 1,
+            killed: false,
+          };
+        }
+        return {
+          stdout: JSON.stringify([{ name: "ci", bucket: "pass", state: "SUCCESS" }]),
+          stderr: "",
+          code: 0,
+          killed: false,
+        };
+      },
+    };
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, {
+      pollIntervalMs: 0,
+      initialDelayMs: 0,
+      noChecksGraceMs: 0,
+      sleep: async () => {},
+    });
+    const ctx = fakeContext(workspace);
+    await workflow.start("", ctx);
+    await completeApiPreparation(workflow, ctx, "Ship API change.");
+    await workflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+    expect(latestRun(state).stage).toBe("fixing-pr");
+
+    await writeFile(join(api, "file.txt"), "ci fix\n", "utf8");
+    state.failPushOnce = true;
+    await expect(
+      workflow.handleReport(
+        {
+          action: "pr-fixes-complete",
+          repositories: [
+            {
+              repository: "api",
+              summary: "Fixed CI.",
+              commitMessage: "fix: resolve CI failure",
+              tests: [{ command: "npm test", status: "passed" }],
+            },
+          ],
+        },
+        ctx,
+        undefined,
+      ),
+    ).rejects.toThrow("transient push error");
+
+    const afterFailure = latestRun(state);
+    expect(afterFailure.stage).toBe("fixing-pr");
+    expect(afterFailure.repositories[0]?.head).not.toBe(afterFailure.repositories[0]?.remoteBranchSha);
+
+    const retried = await workflow.handleReport({ action: "pr-fixes-complete" }, ctx, undefined);
+    expect(latestRun(state).stage).toBe("complete");
+    expect(latestRun(state).repositories[0]?.head).toBe(latestRun(state).repositories[0]?.remoteBranchSha);
+    expect(retried.content[0]?.text).toContain("Ship complete.");
+    const pushes = state.commands.filter(({ command, args }) => command === "git" && args[0] === "push");
+    expect(pushes).toHaveLength(3);
   });
 });
