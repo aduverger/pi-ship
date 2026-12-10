@@ -61,6 +61,8 @@ Start with "Background you need first": a concise explanation of the feature, re
 
 Before recommending a disposition, distinguish technical validity from whether a fix is proportionate now. For scenario-dependent findings, inspect relevant authoritative fixtures, source data, production-like examples, current tests, and UI or API prevention paths when available. Classify the scenario as current, realistically reachable, or theoretical; estimate its likely frequency and fix surface; and identify undefined product semantics. The rationale must summarize this evidence when relevant. Technical validity and a small patch are not sufficient. Fix when the issue affects agreed behavior or exposes a direct, credible threat to a security or data-integrity invariant and the remedy is proportionate. Prefer accept or defer for theoretical cases; do not create new guarantees merely to close findings. Apply this investigation only where relevant; direct bugs do not require artificial fixture or reachability checks.`;
 
+const PR_WATCH_STAGES = new Set<ShipRun["stage"]>(["watching", "awaiting-pr-decision", "fixing-pr"]);
+
 const ACTIVE_STAGES = new Set<ShipRun["stage"]>([
   "preflight",
   "rebasing",
@@ -72,9 +74,7 @@ const ACTIVE_STAGES = new Set<ShipRun["stage"]>([
   "fixing",
   "drafting",
   "publishing",
-  "watching",
-  "awaiting-pr-decision",
-  "fixing-pr",
+  ...PR_WATCH_STAGES,
 ]);
 
 interface WorkflowResult {
@@ -278,12 +278,7 @@ export class ShipWorkflow {
       ? ` (auto, review round ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
       : " (interactive)";
     const lines = [`Ship ${this.run.id.slice(0, 8)}: ${this.run.stage}${mode}`];
-    if (
-      this.run.prWatchCycle
-      || this.run.stage === "watching"
-      || this.run.stage === "awaiting-pr-decision"
-      || this.run.stage === "fixing-pr"
-    ) {
+    if (this.run.prWatchCycle || PR_WATCH_STAGES.has(this.run.stage)) {
       lines.push(`PR watch cycle: ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES}`);
     }
     for (const repository of this.run.repositories) {
@@ -716,16 +711,11 @@ export class ShipWorkflow {
       throw new Error("The user has not responded to the review yet. Present the plan and wait for their decision.");
     }
 
-    const decisions = input.decisions ?? [];
-    const byId = new Map(decisions.map((decision) => [decision.findingId, decision]));
-    const findingIds = new Set(this.run.review.result.findings.map((finding) => finding.id));
-    if (byId.size !== decisions.length) throw new Error("Finding decisions contain duplicate ids.");
-    for (const findingId of findingIds) {
-      if (!byId.has(findingId)) throw new Error(`Missing decision for finding ${findingId}.`);
-    }
-    for (const findingId of byId.keys()) {
-      if (!findingIds.has(findingId)) throw new Error(`Unknown finding decision ${findingId}.`);
-    }
+    const decisions = this.validateDecisions(
+      input.decisions,
+      this.run.review.result.findings.map((finding) => finding.id),
+      "finding",
+    );
 
     if (reachedAutoReviewLimit(this.run) && decisions.some((decision) => decision.action === "fix")) {
       throw new Error(
@@ -975,16 +965,11 @@ export class ShipWorkflow {
       throw new Error("The user has not responded to the PR comments yet. Present the analysis and wait for their decision.");
     }
 
-    const decisions = input.decisions ?? [];
-    const byId = new Map(decisions.map((decision) => [decision.findingId, decision]));
-    const commentIds = new Set(this.run.prWatch.comments.map((comment) => comment.id));
-    if (byId.size !== decisions.length) throw new Error("PR comment decisions contain duplicate ids.");
-    for (const commentId of commentIds) {
-      if (!byId.has(commentId)) throw new Error(`Missing decision for PR comment ${commentId}.`);
-    }
-    for (const commentId of byId.keys()) {
-      if (!commentIds.has(commentId)) throw new Error(`Unknown PR comment decision ${commentId}.`);
-    }
+    const decisions = this.validateDecisions(
+      input.decisions,
+      this.run.prWatch.comments.map((comment) => comment.id),
+      "PR comment",
+    );
 
     if (reachedPrWatchLimit(this.run) && decisions.some((decision) => decision.action === "fix")) {
       throw new Error(
@@ -1218,11 +1203,14 @@ export class ShipWorkflow {
     const ciNote = this.run.prWatch.failedChecks.length > 0
       ? "\n\nFailed CI checks are also present and will be investigated and fixed in the next step."
       : "";
-    const modeGuidance = !this.run.auto
-      ? 'Then stop. Do not call ship_report with action "pr-decision" until the user explicitly responds.'
-      : reachedPrWatchLimit(this.run)
-        ? `This is the final autonomous post-PR watch cycle (${MAX_PR_WATCH_CYCLES}/${MAX_PR_WATCH_CYCLES}). Do not make or recommend another in-run fix. Use accept for comments that are proportionate tradeoffs and defer for fix-worthy items, preserving the recommended follow-up in each defer rationale. Then, in this same turn, call ship_report with action "pr-decision" for every comment. Do not wait for user input.`
-        : 'State your recommended disposition for every comment, then, in this same turn, call ship_report with action "pr-decision" using exactly those dispositions and concise evidence-based rationales. Do not wait for user input.';
+    let modeGuidance: string;
+    if (!this.run.auto) {
+      modeGuidance = 'Then stop. Do not call ship_report with action "pr-decision" until the user explicitly responds.';
+    } else if (reachedPrWatchLimit(this.run)) {
+      modeGuidance = `This is the final autonomous post-PR watch cycle (${MAX_PR_WATCH_CYCLES}/${MAX_PR_WATCH_CYCLES}). Do not make or recommend another in-run fix. Use accept for comments that are proportionate tradeoffs and defer for fix-worthy items, preserving the recommended follow-up in each defer rationale. Then, in this same turn, call ship_report with action "pr-decision" for every comment. Do not wait for user input.`;
+    } else {
+      modeGuidance = 'State your recommended disposition for every comment, then, in this same turn, call ship_report with action "pr-decision" using exactly those dispositions and concise evidence-based rationales. Do not wait for user input.';
+    }
 
     return `${formatPullRequestWatchBatch(this.run.prWatch)}${priorSection}\n\n${REVIEW_DECISION_ANALYSIS}\n\nEvaluate each new PR comment (C1, C2, ...) using its id as findingId. Do not post replies or resolve threads on GitHub.${ciNote}\n\n${modeGuidance}`;
   }
@@ -1339,6 +1327,25 @@ export class ShipWorkflow {
         finding.severity === "blocking" &&
         (finding.repository === repositoryName || finding.relatedRepositories.includes(repositoryName)),
     );
+  }
+
+  private validateDecisions(
+    inputDecisions: readonly FindingDecision[] | undefined,
+    expectedIds: readonly string[],
+    label: string,
+  ): FindingDecision[] {
+    const decisions = [...(inputDecisions ?? [])];
+    const byId = new Map(decisions.map((decision) => [decision.findingId, decision]));
+    const expected = new Set(expectedIds);
+    const titleLabel = label[0]!.toUpperCase() + label.slice(1);
+    if (byId.size !== decisions.length) throw new Error(`${titleLabel} decisions contain duplicate ids.`);
+    for (const id of expected) {
+      if (!byId.has(id)) throw new Error(`Missing decision for ${label} ${id}.`);
+    }
+    for (const id of byId.keys()) {
+      if (!expected.has(id)) throw new Error(`Unknown ${label} decision ${id}.`);
+    }
+    return decisions;
   }
 
   private validateTestCuration(repository: string, summary: TestCurationSummary): void {
@@ -1500,11 +1507,12 @@ export class ShipWorkflow {
       return;
     }
     const latestReview = this.run.review ?? this.run.reviewHistory?.at(-1);
-    const stageDetail = this.run.auto && this.run.stage === "reviewing"
-      ? ` (auto review ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
-      : this.run.stage === "watching"
-        ? ` (watch cycle ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES})`
-        : "";
+    let stageDetail = "";
+    if (this.run.auto && this.run.stage === "reviewing") {
+      stageDetail = ` (auto review ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`;
+    } else if (this.run.stage === "watching") {
+      stageDetail = ` (watch cycle ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES})`;
+    }
     ctx.ui.setWidget(
       "pi-ship",
       [
