@@ -12,7 +12,7 @@ Run `/ship` on a repository or multi-repo workspace to **rebase your branch, sim
 2. **Simplify** — Cleans up changed code and removes unnecessary complexity without changing behavior.
 3. **Curate tests** — Prunes redundant or brittle branch tests, fills meaningful coverage gaps, and runs validation.
 4. **Independent review** — Spawns a fresh read-only Pi reviewer over the full workspace diff, evaluates findings (`fix` / `accept` / `defer`), and applies approved fixes across review rounds.
-5. **Push & open draft PRs** — Pushes reviewed commits (`--force-with-lease`) and creates or updates cross-linked draft GitHub PRs.
+5. **Push & open draft PRs** — Pushes reviewed commits (`--force-with-lease`) and creates or updates draft GitHub PRs.
 6. **Watch CI & PR comments** — Polls PR checks and new PR comments after pushing, investigates and fixes failing CI, triages PR comments with the same review-decision criteria, pushes follow-up fixes (up to 3 cycles), and re-triggers comment-based automated reviewers when needed.
 
 ## Requirements

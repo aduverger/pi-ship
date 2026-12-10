@@ -48,7 +48,6 @@ const modules = [
   "git",
   "index",
   "pr-watch",
-  "related-prs",
   "review-display",
   "reviewer-child",
   "reviewer",

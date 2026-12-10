@@ -56,6 +56,7 @@ interface FakePiState {
   entries: Array<{ customType: string; data: unknown }>;
   messages: Array<{ content: string }>;
   commands: Array<{ command: string; args: string[] }>;
+  pullRequestBodies?: Array<{ action: "create" | "edit"; repo: string; body: string }>;
   existingPullRequest?: { number: number; url: string; isDraft?: boolean };
   failCommitOnceIn?: string;
   failPushOnce?: boolean;
@@ -89,10 +90,31 @@ function fakePi(state: FakePiState): ExtensionAPI {
         };
       }
       if (args[0] === "pr" && args[1] === "create") {
-        const repository = args[args.indexOf("--repo") + 1];
+        const repository = args[args.indexOf("--repo") + 1] ?? "";
+        const bodyPath = args[args.indexOf("--body-file") + 1];
+        if (bodyPath) {
+          state.pullRequestBodies ??= [];
+          state.pullRequestBodies.push({
+            action: "create",
+            repo: repository,
+            body: await readFile(bodyPath, "utf8"),
+          });
+        }
         return { stdout: `https://github.com/${repository}/pull/1\n`, stderr: "", code: 0, killed: false };
       }
       if (args[0] === "pr" && (args[1] === "edit" || args[1] === "ready")) {
+        if (args[1] === "edit") {
+          const repository = args[args.indexOf("--repo") + 1] ?? "";
+          const bodyPath = args[args.indexOf("--body-file") + 1];
+          if (bodyPath) {
+            state.pullRequestBodies ??= [];
+            state.pullRequestBodies.push({
+              action: "edit",
+              repo: repository,
+              body: await readFile(bodyPath, "utf8"),
+            });
+          }
+        }
         return { stdout: "", stderr: "", code: 0, killed: false };
       }
       if (args[0] === "pr" && args[1] === "checks") {
@@ -705,6 +727,8 @@ describe("ShipWorkflow", () => {
       ctx,
       undefined,
     );
+    expect(drafting.content[0]?.text).toContain("Rollout / Follow-ups");
+    expect(drafting.content[0]?.text).not.toContain("Cross-repository context");
     expect(drafting.content[0]?.text).toContain("[blocking] api: Preserve the API contract");
     expect(drafting.content[0]?.text).toContain("Restore compatibility in follow-up.");
     expect(drafting.content[0]?.text).toContain("The current API prevents this theoretical case.");
@@ -724,7 +748,7 @@ describe("ShipWorkflow", () => {
     const deferredPublication = await workflow.handleReport(
       {
         action: "publish",
-        drafts: [{ repository: "api", title: "Update API", body: "## Risks or follow-ups\n\nRestore compatibility." }],
+        drafts: [{ repository: "api", title: "Update API", body: "## Rollout / Follow-ups\n\nRestore compatibility." }],
       },
       ctx,
       undefined,
@@ -739,7 +763,7 @@ describe("ShipWorkflow", () => {
     await workflow.handleReport(
       {
         action: "publish",
-        drafts: [{ repository: "api", title: "Update API", body: "## Risks or follow-ups\n\nRestore compatibility." }],
+        drafts: [{ repository: "api", title: "Update API", body: "## Rollout / Follow-ups\n\nRestore compatibility." }],
       },
       ctx,
       undefined,
@@ -1506,5 +1530,78 @@ describe("ShipWorkflow", () => {
     expect(retried.content[0]?.text).toContain("Ship complete.");
     const pushes = state.commands.filter(({ command, args }) => command === "git" && args[0] === "push");
     expect(pushes).toHaveLength(3);
+  });
+
+  it("drafts concise PR bodies and publishes multi-repo PRs without Related pull requests or redundant edits", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-pr-bodies-"));
+    await createClonedRepository(workspace, "api", true);
+    await createClonedRepository(workspace, "frontend", true);
+    const state: FakePiState = { entries: [], messages: [], commands: [] };
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, instantWatchOptions);
+    const ctx = fakeContext(workspace);
+
+    await workflow.start("--no-watch", ctx);
+    await workflow.handleReport(
+      {
+        action: "simplification-complete",
+        intent: "Align API and frontend session handling.",
+        repositories: ["api", "frontend"].map((repository) => ({
+          repository,
+          summary: `Updated ${repository}.`,
+          tests: [{ command: "npm test", status: "passed" as const }],
+        })),
+      },
+      ctx,
+      undefined,
+    );
+    const drafting = await workflow.handleReport(
+      {
+        action: "testing-complete",
+        repositories: ["api", "frontend"].map((repository) => ({
+          repository,
+          summary: `Updated ${repository}.`,
+          tests: [{ command: "npm test", status: "passed" as const }],
+          testCuration: {
+            added: 0,
+            rewritten: 0,
+            consolidated: 0,
+            removed: 0,
+            behaviors: [`${repository} session handling`],
+            remainingGaps: [],
+          },
+        })),
+      },
+      ctx,
+      undefined,
+    );
+
+    const draftPrompt = drafting.content[0]?.text ?? "";
+    expect(draftPrompt).toContain("Organize by behavior, domain concept, or flow—never by file path.");
+    expect(draftPrompt).toContain("**Why**");
+    expect(draftPrompt).toContain("**What changed**");
+    expect(draftPrompt).toContain("**Boundaries & tradeoffs**");
+    expect(draftPrompt).toContain("**Rollout / Follow-ups**");
+    expect(draftPrompt).not.toContain("Cross-repository context");
+    expect(draftPrompt).not.toContain("Related pull requests");
+
+    const apiBody = "## Why\n\nAlign session expiry across services.\n\n## What changed\n\n- Enforce sliding session TTL.";
+    const frontendBody = "## Why\n\nHandle sliding session renewal in the client.\n\n## What changed\n\n- Refresh token before expiry.";
+    await workflow.handleReport(
+      {
+        action: "publish",
+        drafts: [
+          { repository: "api", title: "Enforce sliding session TTL", body: apiBody },
+          { repository: "frontend", title: "Renew sliding sessions before expiry", body: frontendBody },
+        ],
+      },
+      ctx,
+      undefined,
+    );
+
+    expect(state.pullRequestBodies).toEqual([
+      { action: "create", repo: "example/api", body: apiBody },
+      { action: "create", repo: "example/frontend", body: frontendBody },
+    ]);
+    expect(state.commands.some(({ command, args }) => command === "gh" && args[0] === "pr" && args[1] === "edit")).toBe(false);
   });
 });
