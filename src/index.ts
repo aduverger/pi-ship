@@ -46,6 +46,11 @@ const DraftSchema = Type.Object({
   body: Type.String(),
 });
 
+const RetriggerCommentSchema = Type.Object({
+  repository: Type.String(),
+  body: Type.String(),
+});
+
 const ShipReportSchema = Type.Object({
   action: StringEnum([
     "conflict-resolved",
@@ -54,11 +59,14 @@ const ShipReportSchema = Type.Object({
     "decision",
     "fixes-complete",
     "publish",
+    "pr-decision",
+    "pr-fixes-complete",
   ] as const),
   intent: Type.Optional(Type.String()),
   repositories: Type.Optional(Type.Array(RepositoryReportSchema)),
   decisions: Type.Optional(Type.Array(DecisionSchema)),
   drafts: Type.Optional(Type.Array(DraftSchema)),
+  retriggerComments: Type.Optional(Type.Array(RetriggerCommentSchema)),
 });
 
 export default function piShip(pi: ExtensionAPI): void {
@@ -89,7 +97,7 @@ export default function piShip(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("ship", {
-    description: "Rebase, simplify, curate tests, independently review, and publish one repo or a workspace",
+    description: "Rebase, simplify, curate tests, independently review, publish PRs, and watch CI/comments",
     handler: async (args, ctx) => {
       const command = args.trim();
       try {
@@ -116,7 +124,7 @@ export default function piShip(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ship_report",
     label: "Ship Report",
-    description: "Advance the active /ship workflow with structured simplification, test-curation, review-decision, fix, or PR data.",
+    description: "Advance the active /ship workflow with structured simplification, test-curation, review-decision, fix, PR, or post-PR watch data.",
     executionMode: "sequential",
     parameters: ShipReportSchema,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {

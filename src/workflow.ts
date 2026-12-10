@@ -20,6 +20,15 @@ import {
   requireGit,
   type CommandRunner,
 } from "./git.js";
+import {
+  DEFAULT_POST_PUSH_DELAY_MS,
+  fetchPullRequestComments,
+  formatPullRequestWatchBatch,
+  MAX_PR_WATCH_CYCLES,
+  postPullRequestComment,
+  waitForPullRequestSettlement,
+  type PullRequestWatchOptions,
+} from "./pr-watch.js";
 import { withRelatedPullRequests } from "./related-prs.js";
 import {
   formatFullReview,
@@ -63,6 +72,9 @@ const ACTIVE_STAGES = new Set<ShipRun["stage"]>([
   "fixing",
   "drafting",
   "publishing",
+  "watching",
+  "awaiting-pr-decision",
+  "fixing-pr",
 ]);
 
 interface WorkflowResult {
@@ -103,6 +115,17 @@ function reachedAutoReviewLimit(run: ShipRun): boolean {
   return run.auto === true && latestReviewRound(run) >= AUTO_REVIEW_LIMIT;
 }
 
+function reachedPrWatchLimit(run: ShipRun): boolean {
+  return run.auto === true && (run.prWatchCycle ?? 0) >= MAX_PR_WATCH_CYCLES;
+}
+
+function recordHandledCommentIds(repository: ShipRepositoryState, ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  const existing = new Set(repository.handledCommentIds ?? []);
+  for (const id of ids) existing.add(id);
+  repository.handledCommentIds = [...existing];
+}
+
 interface CappedFindingOutcome {
   finding: ReviewFinding;
   decision: FindingDecision;
@@ -134,6 +157,7 @@ export class ShipWorkflow {
   constructor(
     private readonly pi: ExtensionAPI,
     private readonly reviewer: WorkspaceReviewer = runWorkspaceReviewer,
+    private readonly watchOptions: PullRequestWatchOptions = {},
   ) {
     this.runCommand = (command, args, options) => this.pi.exec(command, args, options);
   }
@@ -146,6 +170,7 @@ export class ShipWorkflow {
       if (entry?.type === "custom" && entry.customType === STATE_ENTRY && isStoredRun(entry.data)) {
         this.run = structuredClone(entry.data);
         this.run.auto ??= false;
+        this.run.watch ??= false;
         for (const repository of this.run.repositories) repository.contextOnly ??= false;
         break;
       }
@@ -173,6 +198,17 @@ export class ShipWorkflow {
         return "pi-ship is resolving a rebase conflict. Resolve and stage every unmerged path in the named repository, do not create a commit manually, then call ship_report with action conflict-resolved.";
       case "drafting":
         return "pi-ship is ready to publish. Prepare one GitHub PR title and body per changed repository, then call ship_report with action publish. Do not ask for another confirmation.";
+      case "watching":
+        return "pi-ship is watching published pull requests for CI checks and PR comments.";
+      case "awaiting-pr-decision":
+        if (this.run.auto) {
+          return reachedPrWatchLimit(this.run)
+            ? "pi-ship reached its post-PR watch cycle limit. Analyze every new PR comment, use accept or defer for each one, then call ship_report with action pr-decision without waiting for user input. Do not edit files or reply on GitHub."
+            : "pi-ship is autonomously resolving new PR comments. Analyze every comment, then call ship_report with action pr-decision using your recommended dispositions without waiting for user input. Do not edit files before that tool accepts the decision, and do not reply on GitHub.";
+        }
+        return "pi-ship is awaiting the user's decision on new PR comments. Analyze their latest message against every comment, then call ship_report with action pr-decision. Do not edit files before that tool accepts the decision, and do not reply on GitHub.";
+      case "fixing-pr":
+        return "pi-ship is addressing failed CI checks and/or approved PR comment fixes. Investigate CI failures, make only the needed changes, run relevant tests in every edited repository, do not commit or push, do not reply on GitHub review threads, then call ship_report with action pr-fixes-complete.";
       default:
         return undefined;
     }
@@ -185,10 +221,15 @@ export class ShipWorkflow {
     }
 
     const tokens = args.trim() ? args.trim().split(/\s+/) : [];
-    const auto = tokens.includes("--auto");
-    const unknownOptions = tokens.filter((token) => token.startsWith("-") && token !== "--auto");
+    const knownOptions = new Set(["--auto", "--interactive", "--no-watch"]);
+    const unknownOptions = tokens.filter((token) => token.startsWith("-") && !knownOptions.has(token));
     if (unknownOptions.length > 0) throw new Error(`Unknown /ship option: ${unknownOptions.join(", ")}`);
-    const requested = tokens.filter((token) => token !== "--auto");
+    const explicitAuto = tokens.includes("--auto");
+    const interactive = tokens.includes("--interactive");
+    if (explicitAuto && interactive) throw new Error("Cannot combine --auto and --interactive.");
+    const auto = !interactive;
+    const watch = !tokens.includes("--no-watch");
+    const requested = tokens.filter((token) => !token.startsWith("-"));
     const discovered = await discoverRepositoryPaths(this.runCommand, ctx.cwd, requested);
 
     const dirty: string[] = [];
@@ -221,6 +262,7 @@ export class ShipWorkflow {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       auto,
+      watch,
       repositories,
       rebaseIndex: 0,
     };
@@ -232,8 +274,18 @@ export class ShipWorkflow {
 
   status(ctx: ExtensionContext): string {
     if (!this.run) return "No /ship run is recorded in this session.";
-    const mode = this.run.auto ? ` (auto, review round ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})` : "";
+    const mode = this.run.auto
+      ? ` (auto, review round ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
+      : " (interactive)";
     const lines = [`Ship ${this.run.id.slice(0, 8)}: ${this.run.stage}${mode}`];
+    if (
+      this.run.prWatchCycle
+      || this.run.stage === "watching"
+      || this.run.stage === "awaiting-pr-decision"
+      || this.run.stage === "fixing-pr"
+    ) {
+      lines.push(`PR watch cycle: ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES}`);
+    }
     for (const repository of this.run.repositories) {
       let role = "review context";
       if (repository.contextOnly) role = "workspace context";
@@ -286,6 +338,15 @@ export class ShipWorkflow {
       case "publishing":
         if (!this.run.drafts) throw new Error("Publication drafts are missing.");
         prompt = (await this.publish(ctx, this.run.drafts)).content[0]?.text;
+        break;
+      case "watching":
+        prompt = (await this.watchPullRequests(ctx)).content[0]?.text;
+        break;
+      case "awaiting-pr-decision":
+        prompt = this.buildPrDecisionPrompt();
+        break;
+      case "fixing-pr":
+        prompt = this.buildPrFixPrompt();
         break;
       case "complete":
       case "aborted":
@@ -342,7 +403,11 @@ export class ShipWorkflow {
         return this.handleFixesComplete(input, ctx, signal, onProgress);
       case "publish":
         if (!input.drafts) throw new Error("publish requires drafts.");
-        return this.publish(ctx, input.drafts);
+        return this.publish(ctx, input.drafts, signal, onProgress);
+      case "pr-decision":
+        return this.handlePrDecision(input, ctx);
+      case "pr-fixes-complete":
+        return this.handlePrFixesComplete(input, ctx, signal, onProgress);
     }
   }
 
@@ -735,7 +800,12 @@ export class ShipWorkflow {
     return this.performReview(ctx, signal, onProgress);
   }
 
-  private async publish(ctx: ExtensionContext, drafts: readonly PullRequestDraft[]): Promise<WorkflowResult> {
+  private async publish(
+    ctx: ExtensionContext,
+    drafts: readonly PullRequestDraft[],
+    signal?: AbortSignal,
+    onProgress?: ProgressCallback,
+  ): Promise<WorkflowResult> {
     if (!this.run || (this.run.stage !== "drafting" && this.run.stage !== "publishing")) {
       throw new Error("pi-ship is not ready to publish.");
     }
@@ -786,7 +856,13 @@ export class ShipWorkflow {
       if (repository.pullRequestUrl) continue;
       const draft = byRepository.get(repository.name);
       if (!draft) continue;
-      repository.pullRequestUrl = await this.upsertPullRequest(repository, draft.title, draft.body);
+      const upserted = await this.upsertPullRequest(repository, draft.title, draft.body);
+      repository.pullRequestUrl = upserted.url;
+      if (this.run.watch && repository.handledCommentIds === undefined) {
+        repository.handledCommentIds = upserted.existed
+          ? (await fetchPullRequestComments(this.runCommand, repository, signal)).map((comment) => comment.sourceId)
+          : [];
+      }
       this.persist(ctx);
     }
 
@@ -804,10 +880,221 @@ export class ShipWorkflow {
       await this.editPullRequest(repository, draft.title, body);
     }
 
+    if (!this.run.watch) {
+      this.run.stage = "complete";
+      this.persist(ctx);
+      return this.result(this.completeShipSummary());
+    }
+
+    for (const repository of changed) {
+      if (repository.pullRequestUrl && repository.handledCommentIds === undefined) {
+        repository.handledCommentIds = (await fetchPullRequestComments(this.runCommand, repository, signal))
+          .map((comment) => comment.sourceId);
+      }
+    }
+    this.run.prWatchCycle ??= 0;
+    this.persist(ctx);
+    return this.watchPullRequests(ctx, signal, onProgress);
+  }
+
+  private async watchPullRequests(
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+    onProgress?: ProgressCallback,
+    initialDelayMs?: number,
+  ): Promise<WorkflowResult> {
+    if (!this.run) throw new Error("No active run.");
+    this.run.stage = "watching";
+    this.persist(ctx);
+
+    const settlement = await waitForPullRequestSettlement(
+      this.runCommand,
+      changedRepositories(this.run),
+      {
+        ...this.watchOptions,
+        ...(initialDelayMs !== undefined ? { initialDelayMs: this.watchOptions.initialDelayMs ?? initialDelayMs } : {}),
+      },
+      signal,
+      onProgress,
+    );
+
+    const hasFailedChecks = settlement.failedChecks.length > 0;
+    const hasComments = settlement.comments.length > 0;
+    const hasTimeouts = settlement.timedOutRepositories.length > 0;
+
+    if (!hasFailedChecks && !hasComments) {
+      this.run.stage = "complete";
+      delete this.run.prWatch;
+      this.persist(ctx);
+      const note = hasTimeouts
+        ? `PR watch timed out while checks were still pending in: ${settlement.timedOutRepositories.join(", ")}.`
+        : "All PR checks settled with no failing checks or unhandled comments.";
+      return this.result(this.completeShipSummary(note));
+    }
+
+    const cycle = (this.run.prWatchCycle ?? 0) + 1;
+    const batch = {
+      cycle,
+      observedAt: Date.now(),
+      failedChecks: settlement.failedChecks,
+      comments: settlement.comments,
+      ...(hasTimeouts ? { timedOutRepositories: settlement.timedOutRepositories } : {}),
+    };
+
+    if (hasComments) {
+      this.run.prWatch = batch;
+      this.run.stage = "awaiting-pr-decision";
+      this.persist(ctx);
+      return this.result(this.buildPrDecisionPrompt());
+    }
+
+    if ((this.run.prWatchCycle ?? 0) >= MAX_PR_WATCH_CYCLES) {
+      this.run.prWatch = batch;
+      this.archiveCurrentPrWatch();
+      delete this.run.prWatch;
+      this.run.stage = "complete";
+      this.persist(ctx);
+      return this.result(
+        this.completeShipSummary(
+          `Post-PR watch reached its ${MAX_PR_WATCH_CYCLES}-cycle limit with failing CI checks remaining:\n\n${formatPullRequestWatchBatch(batch)}`,
+        ),
+      );
+    }
+
+    this.run.prWatch = batch;
+    this.run.stage = "fixing-pr";
+    this.persist(ctx);
+    return this.result(this.buildPrFixPrompt());
+  }
+
+  private handlePrDecision(input: ShipReportInput, ctx: ExtensionContext): WorkflowResult {
+    if (!this.run || this.run.stage !== "awaiting-pr-decision" || !this.run.prWatch) {
+      throw new Error("pi-ship is not awaiting a PR comment decision.");
+    }
+    if (!this.run.auto && !this.hasUserMessageAfter(ctx, this.run.prWatch.observedAt)) {
+      throw new Error("The user has not responded to the PR comments yet. Present the analysis and wait for their decision.");
+    }
+
+    const decisions = input.decisions ?? [];
+    const byId = new Map(decisions.map((decision) => [decision.findingId, decision]));
+    const commentIds = new Set(this.run.prWatch.comments.map((comment) => comment.id));
+    if (byId.size !== decisions.length) throw new Error("PR comment decisions contain duplicate ids.");
+    for (const commentId of commentIds) {
+      if (!byId.has(commentId)) throw new Error(`Missing decision for PR comment ${commentId}.`);
+    }
+    for (const commentId of byId.keys()) {
+      if (!commentIds.has(commentId)) throw new Error(`Unknown PR comment decision ${commentId}.`);
+    }
+
+    if (reachedPrWatchLimit(this.run) && decisions.some((decision) => decision.action === "fix")) {
+      throw new Error(
+        `Post-PR watch reached its ${MAX_PR_WATCH_CYCLES}-cycle limit; record fix-worthy comments as defer with the recommended fix preserved in the rationale.`,
+      );
+    }
+
+    this.run.prWatch.decisions = decisions;
+    for (const comment of this.run.prWatch.comments) {
+      recordHandledCommentIds(this.repository(comment.repository), [comment.sourceId]);
+    }
+
+    const hasCommentFixes = decisions.some((decision) => decision.action === "fix");
+    const canFixCi = this.run.prWatch.failedChecks.length > 0 && (this.run.prWatchCycle ?? 0) < MAX_PR_WATCH_CYCLES;
+    if (hasCommentFixes || canFixCi) {
+      this.run.stage = "fixing-pr";
+      this.persist(ctx);
+      return this.result(this.buildPrFixPrompt());
+    }
+
+    const finalBatch = this.run.prWatch;
+    this.archiveCurrentPrWatch();
+    delete this.run.prWatch;
     this.run.stage = "complete";
     this.persist(ctx);
-    const summary = changed.map((repository) => `- ${repository.name}: ${repository.pullRequestUrl}`).join("\n");
-    return this.result(`Ship complete.\n\n${summary}`);
+    const notes: string[] = [];
+    if (finalBatch.failedChecks.length > 0) {
+      notes.push(
+        `Post-PR watch reached its ${MAX_PR_WATCH_CYCLES}-cycle limit with failing CI checks remaining:\n\n${formatPullRequestWatchBatch({ ...finalBatch, comments: [] })}`,
+      );
+    }
+    if (finalBatch.timedOutRepositories && finalBatch.timedOutRepositories.length > 0) {
+      notes.push(`PR checks timed out still pending in: ${finalBatch.timedOutRepositories.join(", ")}.`);
+    }
+    return this.result(this.completeShipSummary(notes.join("\n\n") || undefined));
+  }
+
+  private async handlePrFixesComplete(
+    input: ShipReportInput,
+    ctx: ExtensionContext,
+    signal: AbortSignal | undefined,
+    onProgress?: ProgressCallback,
+  ): Promise<WorkflowResult> {
+    if (!this.run || this.run.stage !== "fixing-pr" || !this.run.prWatch) {
+      throw new Error("pi-ship is not in the post-PR fix stage.");
+    }
+
+    await this.assertContextRepositoriesUnmodified("during PR fixes");
+    const dirtyRepositories: ShipRepositoryState[] = [];
+    for (const repository of reviewRepositories(this.run)) {
+      const head = await requireGit(this.runCommand, repository.path, ["rev-parse", "HEAD"]);
+      if (head !== repository.head) {
+        throw new Error(`${repository.name} was committed during PR fixes; pi-ship owns commits.`);
+      }
+      if (!(await isClean(this.runCommand, repository.path))) {
+        if (!repository.changed || !repository.pullRequestUrl) {
+          throw new Error(`PR fix modified repository without a published PR: ${repository.name}.`);
+        }
+        dirtyRepositories.push(repository);
+      }
+    }
+
+    const hasCommentFixes = (this.run.prWatch.decisions ?? []).some((decision) => decision.action === "fix");
+    if (dirtyRepositories.length === 0 && (hasCommentFixes || this.run.prWatch.failedChecks.length === 0)) {
+      throw new Error("No PR fix changes were made.");
+    }
+
+    const requiredReports = [...new Set([...changedRepositories(this.run), ...dirtyRepositories].map((repository) => repository.name))];
+    const reports = this.validateReports(input.repositories, requiredReports);
+    const pendingCommits = dirtyRepositories.map((repository) => {
+      const commitMessage = reports.get(repository.name)?.commitMessage?.trim();
+      if (!commitMessage) throw new Error(`PR-fix report for ${repository.name} requires a commit message.`);
+      if (commitMessage.includes("\n")) throw new Error(`Commit message for ${repository.name} must be one line.`);
+      return { repository, commitMessage };
+    });
+
+    const retriggerComments = (input.retriggerComments ?? []).map((entry) => {
+      const repository = this.repository(entry.repository);
+      if (!repository.changed || !repository.pullRequestUrl) {
+        throw new Error(`Cannot post re-trigger comment for repository without a published PR: ${entry.repository}.`);
+      }
+      const body = entry.body.trim();
+      if (!body) throw new Error(`Re-trigger comment for ${entry.repository} must not be empty.`);
+      return { repository, body };
+    });
+
+    for (const repository of changedRepositories(this.run)) {
+      const report = reports.get(repository.name);
+      if (!report) continue;
+      repository.tests = report.tests;
+    }
+
+    for (const { repository, commitMessage } of pendingCommits) {
+      await this.commitIfDirty(repository, commitMessage);
+      await this.refreshRepository(repository);
+      await this.pushRepository(repository);
+      this.persist(ctx);
+    }
+
+    for (const { repository, body } of retriggerComments) {
+      const postedId = await postPullRequestComment(this.runCommand, repository, body, signal);
+      if (postedId) recordHandledCommentIds(repository, [postedId]);
+      this.persist(ctx);
+    }
+
+    this.run.prWatchCycle = (this.run.prWatchCycle ?? 0) + 1;
+    this.archiveCurrentPrWatch();
+    delete this.run.prWatch;
+    this.persist(ctx);
+    return this.watchPullRequests(ctx, signal, onProgress, DEFAULT_POST_PUSH_DELAY_MS);
   }
 
   private async pushRepository(repository: ShipRepositoryState): Promise<void> {
@@ -826,7 +1113,11 @@ export class ShipWorkflow {
     repository.pushed = true;
   }
 
-  private async upsertPullRequest(repository: ShipRepositoryState, title: string, body: string): Promise<string> {
+  private async upsertPullRequest(
+    repository: ShipRepositoryState,
+    title: string,
+    body: string,
+  ): Promise<{ url: string; existed: boolean }> {
     const existing = await this.pi.exec(
       "gh",
       ["pr", "list", "--repo", repository.githubRepository, "--head", repository.branch, "--state", "open", "--json", "number,url"],
@@ -836,10 +1127,10 @@ export class ShipWorkflow {
     const [pullRequest] = JSON.parse(existing.stdout) as Array<{ number: number; url: string }>;
     if (pullRequest) {
       await this.editPullRequest(repository, title, body, pullRequest.number);
-      return pullRequest.url;
+      return { url: pullRequest.url, existed: true };
     }
 
-    return this.withBodyFile(body, async (bodyPath) => {
+    const url = await this.withBodyFile(body, async (bodyPath) => {
       const created = await this.pi.exec(
         "gh",
         [
@@ -862,6 +1153,7 @@ export class ShipWorkflow {
       if (created.code !== 0) throw new Error(`Could not create PR for ${repository.name}: ${created.stderr.trim()}`);
       return created.stdout.trim();
     });
+    return { url, existed: false };
   }
 
   private async ensurePullRequestDraft(repository: ShipRepositoryState): Promise<void> {
@@ -911,6 +1203,81 @@ export class ShipWorkflow {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  }
+
+  private buildPrDecisionPrompt(): string {
+    if (!this.run?.prWatch) throw new Error("No PR watch batch is available for a decision.");
+    const prior = (this.run.prWatchHistory ?? []).flatMap((batch) => {
+      const byId = new Map(batch.comments.map((comment) => [comment.id, comment]));
+      return (batch.decisions ?? []).map((decision) => {
+        const comment = byId.get(decision.findingId);
+        return `- Cycle ${batch.cycle}, ${decision.findingId} (${comment?.repository ?? "unknown"}, ${comment?.author ?? "unknown"}): ${decision.action} — ${decision.rationale}`;
+      });
+    });
+    const priorSection = prior.length > 0 ? `\n\n### Prior PR comment decisions\n\n${prior.join("\n")}` : "";
+    const ciNote = this.run.prWatch.failedChecks.length > 0
+      ? "\n\nFailed CI checks are also present and will be investigated and fixed in the next step."
+      : "";
+    const modeGuidance = !this.run.auto
+      ? 'Then stop. Do not call ship_report with action "pr-decision" until the user explicitly responds.'
+      : reachedPrWatchLimit(this.run)
+        ? `This is the final autonomous post-PR watch cycle (${MAX_PR_WATCH_CYCLES}/${MAX_PR_WATCH_CYCLES}). Do not make or recommend another in-run fix. Use accept for comments that are proportionate tradeoffs and defer for fix-worthy items, preserving the recommended follow-up in each defer rationale. Then, in this same turn, call ship_report with action "pr-decision" for every comment. Do not wait for user input.`
+        : 'State your recommended disposition for every comment, then, in this same turn, call ship_report with action "pr-decision" using exactly those dispositions and concise evidence-based rationales. Do not wait for user input.';
+
+    return `${formatPullRequestWatchBatch(this.run.prWatch)}${priorSection}\n\n${REVIEW_DECISION_ANALYSIS}\n\nEvaluate each new PR comment (C1, C2, ...) using its id as findingId. Do not post replies or resolve threads on GitHub.${ciNote}\n\n${modeGuidance}`;
+  }
+
+  private buildPrFixPrompt(): string {
+    if (!this.run?.prWatch) throw new Error("No PR watch batch is available for fixes.");
+    const sections: string[] = [];
+    if (this.run.prWatch.failedChecks.length > 0) {
+      const checks = this.run.prWatch.failedChecks.map((check) => {
+        const workflow = check.workflow ? ` (${check.workflow})` : "";
+        const link = check.link ? ` — ${check.link}` : "";
+        return `- ${check.repository}: ${check.name}${workflow} [${check.state}]${link}`;
+      });
+      sections.push(
+        `Investigate and fix these failed CI checks (for example using \`gh run view <run-id> --log-failed\` or inspecting the check link/workflow):\n\n${checks.join("\n")}\n\nIf a CI failure is ambiguous or requires product guidance, stop and ask the user.`,
+      );
+    }
+
+    const commentById = new Map(this.run.prWatch.comments.map((comment) => [comment.id, comment]));
+    const approvedCommentFixes = (this.run.prWatch.decisions ?? [])
+      .filter((decision) => decision.action === "fix")
+      .map((decision) => {
+        const comment = commentById.get(decision.findingId);
+        const location = comment?.path ? ` (${comment.path}${comment.line ? `:${comment.line}` : ""})` : "";
+        return `- ${decision.findingId} (${comment?.repository ?? "unknown"}${location}, by ${comment?.author ?? "unknown"}):\n  Comment: ${comment?.body ?? ""}\n  Decision rationale: ${decision.rationale}`;
+      });
+    if (approvedCommentFixes.length > 0) {
+      sections.push(
+        `Apply only these approved PR comment fixes:\n\n${approvedCommentFixes.join("\n")}\n\nTreat each approved decision rationale as authoritative over the original comment. Apply the smallest sufficient correction; do not add adjacent hardening. Keep new tests focused on the concrete defect, not every branch of the fix.`,
+      );
+    }
+
+    return `${sections.join("\n\n")}\n\nRead surrounding and cross-repository code as needed. Do not commit or push, and do not post review replies or resolve threads on GitHub. Run relevant tests in every edited repository, then call ship_report with action "pr-fixes-complete" and repository reports containing exact test commands and outcomes. For every repository you edit, include a concise, one-line commitMessage describing the actual change. If an automated reviewer (such as Claude) commented on a PR and needs a comment to re-trigger its review on the new commit, include it in retriggerComments (pi-ship will post it after pushing); otherwise omit retriggerComments and let CI handle re-running automatically on push.`;
+  }
+
+  private completeShipSummary(note?: string): string {
+    if (!this.run) return "Ship complete.";
+    const summary = changedRepositories(this.run)
+      .map((repository) => `- ${repository.name}: ${repository.pullRequestUrl}`)
+      .join("\n");
+    const prDispositions = (this.run.prWatchHistory ?? []).flatMap((batch) => {
+      const byId = new Map(batch.comments.map((comment) => [comment.id, comment]));
+      return (batch.decisions ?? [])
+        .filter((decision) => decision.action !== "fix")
+        .map((decision) => {
+          const comment = byId.get(decision.findingId);
+          return `- [${decision.action}] ${comment?.repository ?? "unknown"} (${comment?.author ?? "unknown"}): ${decision.rationale}`;
+        });
+    });
+    const parts = [`Ship complete.\n\n${summary}`];
+    if (note) parts.push(note);
+    if (prDispositions.length > 0) {
+      parts.push(`PR comment dispositions:\n${prDispositions.join("\n")}`);
+    }
+    return parts.join("\n\n");
   }
 
   private buildReviewDecisionGuidance(): string {
@@ -1015,9 +1382,13 @@ export class ShipWorkflow {
 
   private hasUserMessageAfterReview(ctx: ExtensionContext): boolean {
     const completedAt = this.run?.review?.completedAt ?? Number.POSITIVE_INFINITY;
+    return this.hasUserMessageAfter(ctx, completedAt);
+  }
+
+  private hasUserMessageAfter(ctx: ExtensionContext, since: number): boolean {
     return ctx.sessionManager.getBranch().some((entry: SessionEntry) => {
       if (entry.type !== "message" || entry.message.role !== "user") return false;
-      return entry.message.timestamp > completedAt;
+      return entry.message.timestamp > since;
     });
   }
 
@@ -1080,6 +1451,16 @@ export class ShipWorkflow {
     }
   }
 
+  private archiveCurrentPrWatch(): void {
+    const run = this.run;
+    const batch = run?.prWatch;
+    if (!batch) return;
+    run.prWatchHistory ??= [];
+    if (!run.prWatchHistory.some((archived) => archived.observedAt === batch.observedAt)) {
+      run.prWatchHistory.push(batch);
+    }
+  }
+
   private repository(name: string): ShipRepositoryState {
     const repository = this.run?.repositories.find((candidate) => candidate.name === name);
     if (!repository) throw new Error(`Unknown selected repository: ${name}`);
@@ -1119,13 +1500,15 @@ export class ShipWorkflow {
       return;
     }
     const latestReview = this.run.review ?? this.run.reviewHistory?.at(-1);
-    const autoReview = this.run.auto && this.run.stage === "reviewing"
+    const stageDetail = this.run.auto && this.run.stage === "reviewing"
       ? ` (auto review ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
-      : "";
+      : this.run.stage === "watching"
+        ? ` (watch cycle ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES})`
+        : "";
     ctx.ui.setWidget(
       "pi-ship",
       [
-        `Ship ${this.run.id.slice(0, 8)} — ${this.run.stage}${autoReview}`,
+        `Ship ${this.run.id.slice(0, 8)} — ${this.run.stage}${stageDetail}`,
         ...(latestReview ? [`  ${reviewHeadline(latestReview)}`] : []),
         ...this.run.repositories.map((repository) => `  ${repository.changed ? "●" : "○"} ${repository.name}`),
       ],

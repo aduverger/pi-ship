@@ -58,6 +58,8 @@ interface FakePiState {
   commands: Array<{ command: string; args: string[] }>;
   existingPullRequest?: { number: number; url: string; isDraft?: boolean };
   failCommitOnceIn?: string;
+  prChecks?: (args: string[]) => CommandResult;
+  ghApi?: (args: string[]) => CommandResult;
 }
 
 function latestRun(state: FakePiState): ShipRun {
@@ -91,6 +93,20 @@ function fakePi(state: FakePiState): ExtensionAPI {
       }
       if (args[0] === "pr" && (args[1] === "edit" || args[1] === "ready")) {
         return { stdout: "", stderr: "", code: 0, killed: false };
+      }
+      if (args[0] === "pr" && args[1] === "checks") {
+        if (state.prChecks) return state.prChecks(args);
+        return {
+          stdout: JSON.stringify([{ name: "ci", bucket: "pass", state: "SUCCESS" }]),
+          stderr: "",
+          code: 0,
+          killed: false,
+        };
+      }
+      if (args[0] === "api") {
+        if (state.ghApi) return state.ghApi(args);
+        if (args.includes("POST")) return { stdout: "999\n", stderr: "", code: 0, killed: false };
+        return { stdout: "[]", stderr: "", code: 0, killed: false };
       }
       throw new Error(`Unexpected gh command: ${args.join(" ")}`);
     }
@@ -1077,5 +1093,326 @@ describe("ShipWorkflow", () => {
     const reviewEntry = state.entries.at(-1);
     expect(reviewEntry?.customType).toBe("pi-ship-review");
     expect(reviewEntry?.data).toMatchObject({ review: { decisions: decision.decisions } });
+  });
+
+  it("defaults to auto + watch mode, supports --interactive and --no-watch, and rejects conflicting flags", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-flags-"));
+    await createClonedRepository(workspace, "api", true);
+    const state: FakePiState = { entries: [], messages: [], commands: [] };
+    const workflow = new ShipWorkflow(fakePi(state), blockingReviewer);
+    const ctx = fakeContext(workspace);
+
+    await expect(workflow.start("--auto --interactive", ctx)).rejects.toThrow("Cannot combine --auto and --interactive");
+
+    await workflow.start("", ctx);
+    expect(latestRun(state)).toMatchObject({ auto: true, watch: true });
+    await completeApiPreparation(workflow, ctx, "Ship API change.");
+    await workflow.handleReport(
+      {
+        action: "decision",
+        decisions: [{ findingId: "R1", action: "accept", rationale: "Acceptable tradeoff." }],
+      },
+      ctx,
+      undefined,
+    );
+    await workflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+    expect(state.commands.some(({ command, args }) => command === "gh" && args[0] === "pr" && args[1] === "checks")).toBe(true);
+
+    const noWatchState: FakePiState = { entries: [], messages: [], commands: [] };
+    const noWatchWorkflow = new ShipWorkflow(fakePi(noWatchState), passingReviewer);
+    await noWatchWorkflow.start("--interactive --no-watch", ctx);
+    expect(latestRun(noWatchState)).toMatchObject({ auto: false, watch: false });
+    await completeApiPreparation(noWatchWorkflow, ctx, "Ship API change.");
+    await noWatchWorkflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+    expect(latestRun(noWatchState).stage).toBe("complete");
+    expect(noWatchState.commands.some(({ command, args }) => command === "gh" && args[0] === "pr" && args[1] === "checks")).toBe(false);
+  });
+
+  it("investigates failed CI checks after publish, commits and pushes the fix, and finishes when CI turns green", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-ci-fix-"));
+    const api = await createClonedRepository(workspace, "api", true);
+    let checkCalls = 0;
+    const state: FakePiState = {
+      entries: [],
+      messages: [],
+      commands: [],
+      prChecks: () => {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          return {
+            stdout: JSON.stringify([
+              { name: "unit-tests", bucket: "fail", state: "FAILURE", link: "https://github.com/example/api/actions/runs/55" },
+            ]),
+            stderr: "",
+            code: 1,
+            killed: false,
+          };
+        }
+        return {
+          stdout: JSON.stringify([{ name: "unit-tests", bucket: "pass", state: "SUCCESS" }]),
+          stderr: "",
+          code: 0,
+          killed: false,
+        };
+      },
+    };
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, {
+      pollIntervalMs: 0,
+      initialDelayMs: 0,
+      noChecksGraceMs: 0,
+      sleep: async () => {},
+    });
+    const ctx = fakeContext(workspace);
+    await workflow.start("", ctx);
+    await completeApiPreparation(workflow, ctx, "Ship API change.");
+
+    const published = await workflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+
+    expect(latestRun(state).stage).toBe("fixing-pr");
+    expect(published.content[0]?.text).toContain("unit-tests");
+    expect(published.content[0]?.text).toContain("https://github.com/example/api/actions/runs/55");
+
+    await writeFile(join(api, "file.txt"), "ci fix\n", "utf8");
+    const completed = await workflow.handleReport(
+      {
+        action: "pr-fixes-complete",
+        repositories: [
+          {
+            repository: "api",
+            summary: "Fixed failing unit test.",
+            commitMessage: "fix: resolve unit test failure",
+            tests: [{ command: "npm test", status: "passed" }],
+          },
+        ],
+      },
+      ctx,
+      undefined,
+    );
+
+    expect(latestRun(state).stage).toBe("complete");
+    expect(latestRun(state).prWatchCycle).toBe(1);
+    expect(completed.content[0]?.text).toContain("Ship complete.");
+    expect(await execFileAsync("git", ["log", "-1", "--pretty=%s"], { cwd: api }).then(({ stdout }) => stdout.trim())).toBe(
+      "fix: resolve unit test failure",
+    );
+    const pushes = state.commands.filter(({ command, args }) => command === "git" && args[0] === "push");
+    expect(pushes).toHaveLength(2);
+  });
+
+  it("evaluates new PR comments with review analysis, ignores pre-existing comments, and posts re-trigger comment after push", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-pr-comments-"));
+    const api = await createClonedRepository(workspace, "api", true);
+    let watchPhase = 0;
+    const postedComments: string[] = [];
+    const state: FakePiState = {
+      entries: [],
+      messages: [],
+      commands: [],
+      existingPullRequest: { number: 7, url: "https://github.com/example/api/pull/7", isDraft: true },
+      ghApi: (args) => {
+        if (args.includes("POST")) {
+          const bodyArg = args.find((arg) => arg.startsWith("body=")) ?? "";
+          postedComments.push(bodyArg.slice("body=".length));
+          return { stdout: "500\n", stderr: "", code: 0, killed: false };
+        }
+        const endpoint = args.at(-1) ?? "";
+        if (endpoint.endsWith("/pulls/7/comments")) {
+          if (watchPhase === 0) {
+            return {
+              stdout: JSON.stringify([
+                { id: 1, user: { login: "human" }, body: "Old resolved thread.", created_at: "2026-01-01T00:00:00Z" },
+              ]),
+              stderr: "",
+              code: 0,
+              killed: false,
+            };
+          }
+          return {
+            stdout: JSON.stringify([
+              { id: 1, user: { login: "human" }, body: "Old resolved thread.", created_at: "2026-01-01T00:00:00Z" },
+              { id: 2, user: { login: "claude[bot]" }, body: "Null dereference on empty body.", created_at: "2026-01-01T01:00:00Z", path: "file.txt", line: 1 },
+              { id: 3, user: { login: "reviewer" }, body: "Consider theoretical future sharding.", created_at: "2026-01-01T01:01:00Z", path: "file.txt", line: 1 },
+            ]),
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }
+        if (endpoint.endsWith("/issues/7/comments")) {
+          if (postedComments.length > 0) {
+            return {
+              stdout: JSON.stringify([
+                { id: 500, user: { login: "me" }, body: postedComments[0], created_at: "2026-01-01T01:05:00Z" },
+              ]),
+              stderr: "",
+              code: 0,
+              killed: false,
+            };
+          }
+          return { stdout: "[]", stderr: "", code: 0, killed: false };
+        }
+        return { stdout: "[]", stderr: "", code: 0, killed: false };
+      },
+      prChecks: () => {
+        watchPhase += 1;
+        return {
+          stdout: JSON.stringify([{ name: "ci", bucket: "pass", state: "SUCCESS" }]),
+          stderr: "",
+          code: 0,
+          killed: false,
+        };
+      },
+    };
+
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, {
+      pollIntervalMs: 0,
+      initialDelayMs: 0,
+      noChecksGraceMs: 0,
+      sleep: async () => {},
+    });
+    const ctx = fakeContext(workspace);
+    await workflow.start("--interactive", ctx);
+    await completeApiPreparation(workflow, ctx, "Ship API change.");
+
+    const awaiting = await workflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+
+    expect(latestRun(state).stage).toBe("awaiting-pr-decision");
+    expect(awaiting.content[0]?.text).toContain("Background you need first");
+    expect(awaiting.content[0]?.text).toContain("Null dereference on empty body.");
+    expect(awaiting.content[0]?.text).not.toContain("Old resolved thread.");
+
+    const decisionInput = {
+      action: "pr-decision" as const,
+      decisions: [
+        { findingId: "C1", action: "fix" as const, rationale: "Directly reachable null dereference." },
+        { findingId: "C2", action: "accept" as const, rationale: "Theoretical out-of-scope sharding." },
+      ],
+    };
+    await expect(workflow.handleReport(decisionInput, ctx, undefined)).rejects.toThrow("user has not responded");
+
+    const userEntry = {
+      type: "message",
+      id: "user-pr",
+      parentId: null,
+      timestamp: new Date(Date.now() + 60_000).toISOString(),
+      message: { role: "user", content: "Fix C1, accept C2", timestamp: Date.now() + 60_000 },
+    } as SessionEntry;
+    const fixing = await workflow.handleReport(decisionInput, fakeContext(workspace, [userEntry]), undefined);
+    expect(latestRun(state).stage).toBe("fixing-pr");
+    expect(fixing.content[0]?.text).toContain("retriggerComments");
+
+    await writeFile(join(api, "file.txt"), "handled empty body\n", "utf8");
+    const completed = await workflow.handleReport(
+      {
+        action: "pr-fixes-complete",
+        repositories: [
+          {
+            repository: "api",
+            summary: "Guarded empty body.",
+            commitMessage: "fix: guard empty request body",
+            tests: [{ command: "npm test", status: "passed" }],
+          },
+        ],
+        retriggerComments: [{ repository: "api", body: "@claude review" }],
+      },
+      ctx,
+      undefined,
+    );
+
+    expect(postedComments).toEqual(["@claude review"]);
+    const pushIndices = state.commands
+      .map((entry, index) => (entry.command === "git" && entry.args[0] === "push" ? index : -1))
+      .filter((index) => index >= 0);
+    const lastPushIndex = pushIndices.at(-1) ?? -1;
+    const postCommentIndex = state.commands.findIndex(({ command, args }) => command === "gh" && args[0] === "api" && args.includes("POST"));
+    expect(postCommentIndex).toBeGreaterThan(lastPushIndex);
+    expect(latestRun(state).stage).toBe("complete");
+    expect(completed.content[0]?.text).toContain("Theoretical out-of-scope sharding.");
+  });
+
+  it("enforces the 3-cycle post-PR watch cap in auto mode", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "pi-ship-watch-cap-"));
+    await createClonedRepository(workspace, "api", true);
+    const state: FakePiState = {
+      entries: [],
+      messages: [],
+      commands: [],
+      prChecks: () => ({
+        stdout: JSON.stringify([{ name: "ci", bucket: "fail", state: "FAILURE" }]),
+        stderr: "",
+        code: 1,
+        killed: false,
+      }),
+      ghApi: (args) => {
+        const endpoint = args.at(-1) ?? "";
+        if (endpoint.endsWith("/pulls/1/comments")) {
+          return {
+            stdout: JSON.stringify([
+              { id: 88, user: { login: "claude[bot]" }, body: "Still failing check.", created_at: "2026-01-01T02:00:00Z" },
+            ]),
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }
+        return { stdout: "[]", stderr: "", code: 0, killed: false };
+      },
+    };
+
+    const workflow = new ShipWorkflow(fakePi(state), passingReviewer, {
+      pollIntervalMs: 0,
+      initialDelayMs: 0,
+      noChecksGraceMs: 0,
+      sleep: async () => {},
+    });
+    const ctx = fakeContext(workspace);
+    await workflow.start("", ctx);
+    await completeApiPreparation(workflow, ctx, "Ship API change.");
+
+    const cappedRun = structuredClone(latestRun(state));
+    cappedRun.prWatchCycle = 3;
+    const entry = { type: "custom", customType: "pi-ship-state", data: cappedRun } as SessionEntry;
+    workflow.restore(fakeContext(workspace, [entry]));
+
+    const awaiting = await workflow.handleReport(
+      { action: "publish", drafts: [{ repository: "api", title: "API", body: "## Intent\n\nUpdate API." }] },
+      ctx,
+      undefined,
+    );
+    expect(latestRun(state).stage).toBe("awaiting-pr-decision");
+    expect(awaiting.content[0]?.text).toContain("final autonomous post-PR watch cycle (3/3)");
+
+    await expect(
+      workflow.handleReport(
+        { action: "pr-decision", decisions: [{ findingId: "C1", action: "fix", rationale: "Try again." }] },
+        ctx,
+        undefined,
+      ),
+    ).rejects.toThrow("3-cycle limit");
+
+    const done = await workflow.handleReport(
+      { action: "pr-decision", decisions: [{ findingId: "C1", action: "defer", rationale: "Investigate flaky CI in follow-up." }] },
+      ctx,
+      undefined,
+    );
+    expect(latestRun(state).stage).toBe("complete");
+    expect(done.content[0]?.text).toContain("3-cycle limit");
+    expect(done.content[0]?.text).toContain("Investigate flaky CI in follow-up.");
   });
 });

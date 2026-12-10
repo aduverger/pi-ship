@@ -66,6 +66,44 @@ export interface PullRequestDraft {
   body: string;
 }
 
+export interface PullRequestCheck {
+  repository: string;
+  name: string;
+  state: string;
+  bucket: string;
+  workflow?: string;
+  link?: string;
+  description?: string;
+}
+
+export interface PullRequestComment {
+  id: string;
+  sourceId: string;
+  repository: string;
+  kind: "review-comment" | "review" | "issue-comment";
+  author: string;
+  body: string;
+  createdAt: string;
+  url?: string;
+  path?: string;
+  line?: number;
+  inReplyToId?: string;
+}
+
+export interface PullRequestWatchBatch {
+  cycle: number;
+  observedAt: number;
+  failedChecks: PullRequestCheck[];
+  comments: PullRequestComment[];
+  decisions?: FindingDecision[];
+  timedOutRepositories?: string[];
+}
+
+export interface PullRequestRetriggerComment {
+  repository: string;
+  body: string;
+}
+
 export type ShipStage =
   | "preflight"
   | "rebasing"
@@ -77,6 +115,9 @@ export type ShipStage =
   | "fixing"
   | "drafting"
   | "publishing"
+  | "watching"
+  | "awaiting-pr-decision"
+  | "fixing-pr"
   | "complete"
   | "aborted";
 
@@ -103,6 +144,7 @@ export interface ShipRepositoryState {
   baseShaAtReview?: string;
   pushed: boolean;
   pullRequestUrl?: string;
+  handledCommentIds?: string[];
 }
 
 export interface StoredReview {
@@ -120,6 +162,7 @@ export interface ShipRun {
   createdAt: number;
   updatedAt: number;
   auto?: boolean;
+  watch?: boolean;
   intent?: string;
   repositories: ShipRepositoryState[];
   rebaseIndex: number;
@@ -127,15 +170,27 @@ export interface ShipRun {
   review?: StoredReview;
   reviewHistory?: StoredReview[];
   drafts?: PullRequestDraft[];
+  prWatchCycle?: number;
+  prWatch?: PullRequestWatchBatch;
+  prWatchHistory?: PullRequestWatchBatch[];
   lastError?: string;
 }
 
 export interface ShipReportInput {
-  action: "conflict-resolved" | "simplification-complete" | "testing-complete" | "decision" | "fixes-complete" | "publish";
+  action:
+    | "conflict-resolved"
+    | "simplification-complete"
+    | "testing-complete"
+    | "decision"
+    | "fixes-complete"
+    | "publish"
+    | "pr-decision"
+    | "pr-fixes-complete";
   intent?: string;
   repositories?: RepositoryReport[];
   decisions?: FindingDecision[];
   drafts?: PullRequestDraft[];
+  retriggerComments?: PullRequestRetriggerComment[];
 }
 
 export interface ReviewerManifestRepository {
