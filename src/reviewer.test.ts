@@ -114,6 +114,7 @@ describe("reviewer provider loading", () => {
     expect(result.summary).toBe(review.result.summary);
     const args = vi.mocked(spawn).mock.calls[0]![1] as string[];
     expect(args).toContain("--no-extensions");
+    expect(args).toContain("--no-mcp");
     const extensions = args.flatMap((arg, index) => arg === "-e" ? [args[index + 1]!] : []);
     expect(extensions).toHaveLength(providerPath ? 2 : 1);
     expect(extensions.some((path) => /reviewer-child\.(ts|js)$/.test(path))).toBe(true);
