@@ -36,7 +36,7 @@ import {
   reviewHeadline,
   type ReviewEntryData,
 } from "./review-display.js";
-import { collectReviewerDecisions, runWorkspaceReviewer } from "./reviewer.js";
+import { collectReviewerDecisions, parseModelReference, runWorkspaceReviewer } from "./reviewer.js";
 import { buildWorkspaceSimplificationPrompt } from "./simplify.js";
 import { buildWorkspaceTestingPrompt } from "./testing.js";
 import type {
@@ -103,6 +103,27 @@ interface WorkflowResult {
 
 type ProgressCallback = (message: string) => void;
 type WorkspaceReviewer = typeof runWorkspaceReviewer;
+
+export function parseStartArgs(args: string): { flags: string[]; reviewerModel?: string; requested: string[] } {
+  const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+  const flags: string[] = [];
+  const requested: string[] = [];
+  let reviewerModel: string | undefined;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token === "--reviewer" || token.startsWith("--reviewer=")) {
+      const value = token === "--reviewer" ? tokens[++index] : token.slice("--reviewer=".length);
+      if (!value || value.startsWith("-")) throw new Error("--reviewer requires a provider/model value.");
+      parseModelReference(value);
+      reviewerModel = value;
+    } else if (token.startsWith("-")) {
+      flags.push(token);
+    } else {
+      requested.push(token);
+    }
+  }
+  return { flags, ...(reviewerModel ? { reviewerModel } : {}), requested };
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -245,16 +266,19 @@ export class ShipWorkflow {
       throw new Error(`A /ship run is already ${this.run.stage}. Use /ship status, /ship resume, or /ship abort.`);
     }
 
-    const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+    const { flags, reviewerModel, requested } = parseStartArgs(args);
     const knownOptions = new Set(["--auto", "--interactive", "--no-watch"]);
-    const unknownOptions = tokens.filter((token) => token.startsWith("-") && !knownOptions.has(token));
+    const unknownOptions = flags.filter((flag) => !knownOptions.has(flag));
     if (unknownOptions.length > 0) throw new Error(`Unknown /ship option: ${unknownOptions.join(", ")}`);
-    const explicitAuto = tokens.includes("--auto");
-    const interactive = tokens.includes("--interactive");
+    const explicitAuto = flags.includes("--auto");
+    const interactive = flags.includes("--interactive");
     if (explicitAuto && interactive) throw new Error("Cannot combine --auto and --interactive.");
     const auto = !interactive;
-    const watch = !tokens.includes("--no-watch");
-    const requested = tokens.filter((token) => !token.startsWith("-"));
+    const watch = !flags.includes("--no-watch");
+    if (reviewerModel) {
+      const { provider, id } = parseModelReference(reviewerModel);
+      if (!ctx.modelRegistry.find(provider, id)) throw new Error(`Unknown reviewer model: ${reviewerModel}`);
+    }
     const discovered = await discoverRepositoryPaths(this.runCommand, ctx.cwd, requested);
 
     const dirty: string[] = [];
@@ -288,6 +312,7 @@ export class ShipWorkflow {
       updatedAt: Date.now(),
       auto,
       watch,
+      ...(reviewerModel ? { reviewerModel } : {}),
       repositories,
       rebaseIndex: 0,
     };
@@ -303,6 +328,7 @@ export class ShipWorkflow {
       ? ` (auto, review round ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
       : " (interactive)";
     const lines = [`Ship ${this.run.id.slice(0, 8)}: ${this.run.stage}${mode}`];
+    lines.push(`Reviewer: ${this.run.reviewerModel ?? "session model"}`);
     if (this.run.prWatchCycle || PR_WATCH_STAGES.has(this.run.stage)) {
       lines.push(`PR watch cycle: ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES}`);
     }
@@ -665,7 +691,7 @@ export class ShipWorkflow {
 
     this.run.stage = "reviewing";
     this.persist(ctx);
-    onProgress?.("Starting independent workspace review");
+    onProgress?.(`Starting independent workspace review (reviewer: ${this.run.reviewerModel ?? "session model"})`);
     const review = await this.reviewer(
       ctx,
       {
@@ -686,6 +712,7 @@ export class ShipWorkflow {
       },
       signal,
       onProgress,
+      this.run.reviewerModel,
     );
 
     const ids = new Set<string>();

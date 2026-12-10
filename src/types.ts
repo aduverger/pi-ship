@@ -165,6 +165,7 @@ export interface ShipRun {
   updatedAt: number;
   auto?: boolean;
   watch?: boolean;
+  reviewerModel?: string;
   intent?: string;
   repositories: ShipRepositoryState[];
   rebaseIndex: number;
