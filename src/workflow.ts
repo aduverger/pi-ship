@@ -104,7 +104,7 @@ interface WorkflowResult {
 type ProgressCallback = (message: string) => void;
 type WorkspaceReviewer = typeof runWorkspaceReviewer;
 
-export function parseStartArgs(args: string): { flags: string[]; reviewerModel?: string; requested: string[] } {
+function parseStartArgs(args: string): { flags: string[]; reviewerModel?: string; requested: string[] } {
   const tokens = args.trim() ? args.trim().split(/\s+/) : [];
   const flags: string[] = [];
   const requested: string[] = [];
@@ -114,7 +114,6 @@ export function parseStartArgs(args: string): { flags: string[]; reviewerModel?:
     if (token === "--reviewer" || token.startsWith("--reviewer=")) {
       const value = token === "--reviewer" ? tokens[++index] : token.slice("--reviewer=".length);
       if (!value || value.startsWith("-")) throw new Error("--reviewer requires a provider/model value.");
-      parseModelReference(value);
       reviewerModel = value;
     } else if (token.startsWith("-")) {
       flags.push(token);
@@ -123,6 +122,10 @@ export function parseStartArgs(args: string): { flags: string[]; reviewerModel?:
     }
   }
   return { flags, ...(reviewerModel ? { reviewerModel } : {}), requested };
+}
+
+function reviewerLabel(run: ShipRun): string {
+  return run.reviewerModel ?? "session model";
 }
 
 function errorMessage(error: unknown): string {
@@ -327,8 +330,7 @@ export class ShipWorkflow {
     const mode = this.run.auto
       ? ` (auto, review round ${latestReviewRound(this.run)}/${AUTO_REVIEW_LIMIT})`
       : " (interactive)";
-    const lines = [`Ship ${this.run.id.slice(0, 8)}: ${this.run.stage}${mode}`];
-    lines.push(`Reviewer: ${this.run.reviewerModel ?? "session model"}`);
+    const lines = [`Ship ${this.run.id.slice(0, 8)}: ${this.run.stage}${mode}`, `Reviewer: ${reviewerLabel(this.run)}`];
     if (this.run.prWatchCycle || PR_WATCH_STAGES.has(this.run.stage)) {
       lines.push(`PR watch cycle: ${this.run.prWatchCycle ?? 0}/${MAX_PR_WATCH_CYCLES}`);
     }
@@ -691,7 +693,7 @@ export class ShipWorkflow {
 
     this.run.stage = "reviewing";
     this.persist(ctx);
-    onProgress?.(`Starting independent workspace review (reviewer: ${this.run.reviewerModel ?? "session model"})`);
+    onProgress?.(`Starting independent workspace review (reviewer: ${reviewerLabel(this.run)})`);
     const review = await this.reviewer(
       ctx,
       {
